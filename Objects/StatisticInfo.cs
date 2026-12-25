@@ -87,14 +87,16 @@ namespace net.vieapps.Services
 		long _lastRequestsTotal;
 		long _lastRequestsHttpTotal;
 
-		long _lastRpcRejected;
 		long _lastRpcRejectedTotal;
-
-		long _lastRpcEntered;
 		long _lastRpcEnteredTotal;
-
-		long _lastRpcCompleted;
 		long _lastRpcCompletedTotal;
+
+		long _rpcRejectedPrev;
+		long _rpcEnteredPrev;
+		long _rpcCompletedPrev;
+		long _rpcLatencyPrev;
+		long _rpcMaxLatencyPrev;
+		long _windowPrev;
 
 		public void IncreaseRequest(bool updateHttp = true)
 		{
@@ -202,7 +204,7 @@ namespace net.vieapps.Services
 		public double GetCacheL2BypassRatio(bool useHttp = true)
 			=> this.GetRatio(this.CacheL2BypassCount, useHttp);
 
-		public long RpcRejectedCount => Volatile.Read(ref this._rpcRejected);
+		public long RpcRejectedCount => this.GetWindowValue(ref this._rpcRejectedPrev);
 
 		public long RpcRejectedTotalCount => Volatile.Read(ref this._rpcRejectedTotal);
 
@@ -215,7 +217,7 @@ namespace net.vieapps.Services
 
 		public int RpcInFlightCount => Volatile.Read(ref this._rpcInFlight);
 
-		public long RpcEnteredCount => Volatile.Read(ref this._rpcEntered);
+		public long RpcEnteredCount => this.GetWindowValue(ref this._rpcEnteredPrev);
 
 		public long RpcEnteredTotalCount => Volatile.Read(ref this._rpcEnteredTotal);
 
@@ -227,7 +229,7 @@ namespace net.vieapps.Services
 			this.TryRotate();
 		}
 
-		public long RpcCompletedCount => Volatile.Read(ref this._rpcCompleted);
+		public long RpcCompletedCount => this.GetWindowValue(ref this._rpcCompletedPrev);
 
 		public long RpcCompletedTotalCount => Volatile.Read(ref this._rpcCompletedTotal);
 
@@ -271,12 +273,12 @@ namespace net.vieapps.Services
 		{
 			get
 			{
-				var count = Volatile.Read(ref this._rpcCompleted);
-				return count <= 0 ? 0 : (double)Volatile.Read(ref this._rpcLatency) / count;
+				var count = this.RpcCompletedCount;
+				return count <= 0 ? 0 : (double)Volatile.Read(ref this._rpcLatencyPrev) / count;
 			}
 		}
 
-		public long RpcMaxLatency => Volatile.Read(ref this._rpcMaxLatency);
+		public long RpcMaxLatency => this.GetWindowValue(ref this._rpcMaxLatencyPrev);
 
 		public double RpcAverageLatencyTotal
 		{
@@ -290,19 +292,19 @@ namespace net.vieapps.Services
 		public long RpcMaxLatencyTotal => Volatile.Read(ref this._rpcMaxLatencyTotal);
 
 		public double GetRpcRejectedRate(double elapsedSeconds)
-			=> this.GetRate(ref this._lastRpcRejected, this.RpcRejectedCount, elapsedSeconds);
+			=> this.GetWindowRate(this.RpcRejectedCount);
 
 		public double GetRpcRejectedTotalRate(double elapsedSeconds)
 			=> this.GetRate(ref this._lastRpcRejectedTotal, this.RpcRejectedTotalCount, elapsedSeconds);
 
 		public double GetRpcEnteredRate(double elapsedSeconds)
-			=> this.GetRate(ref this._lastRpcEntered, this.RpcEnteredCount, elapsedSeconds);
+			=> this.GetWindowRate(this.RpcEnteredCount);
 
 		public double GetRpcEnteredTotalRate(double elapsedSeconds)
 			=> this.GetRate(ref this._lastRpcEnteredTotal, this.RpcEnteredTotalCount, elapsedSeconds);
 
 		public double GetRpcCompletedRate(double elapsedSeconds)
-			=> this.GetRate(ref this._lastRpcCompleted, this.RpcCompletedCount, elapsedSeconds);
+			=> this.GetWindowRate(this.RpcCompletedCount);
 
 		public double GetRpcCompletedTotalRate(double elapsedSeconds)
 			=> this.GetRate(ref this._lastRpcCompletedTotal, this.RpcCompletedTotalCount, elapsedSeconds);
@@ -344,29 +346,23 @@ namespace net.vieapps.Services
 			Interlocked.Exchange(ref this._lastRequestsTotal, 0);
 			Interlocked.Exchange(ref this._lastRequestsHttpTotal, 0);
 
-			Interlocked.Exchange(ref this._lastRpcRejected, 0);
 			Interlocked.Exchange(ref this._lastRpcRejectedTotal, 0);
-
-			Interlocked.Exchange(ref this._lastRpcEntered, 0);
 			Interlocked.Exchange(ref this._lastRpcEnteredTotal, 0);
-
-			Interlocked.Exchange(ref this._lastRpcCompleted, 0);
 			Interlocked.Exchange(ref this._lastRpcCompletedTotal, 0);
+
+			Interlocked.Exchange(ref this._rpcRejectedPrev, 0);
+			Interlocked.Exchange(ref this._rpcEnteredPrev, 0);
+			Interlocked.Exchange(ref this._rpcCompletedPrev, 0);
+			Interlocked.Exchange(ref this._rpcLatencyPrev, 0);
+			Interlocked.Exchange(ref this._rpcMaxLatencyPrev, 0);
+			Interlocked.Exchange(ref this._windowPrev, 0);
 		}
 
-#if NETSTANDARD2_0
-		long _lastRotate = (long)Environment.TickCount;
-#else
 		long _lastRotate = Environment.TickCount64;
-#endif
 
 		void TryRotate()
 		{
-#if NETSTANDARD2_0
-			var now = (long)Environment.TickCount;
-#else
 			var now = Environment.TickCount64;
-#endif
 			var last = Volatile.Read(ref this._lastRotate);
 			if (now - last < this.WindowSize)
 				return;
@@ -374,17 +370,24 @@ namespace net.vieapps.Services
 			if (Interlocked.CompareExchange(ref this._lastRotate, now, last) != last)
 				return;
 
-			Interlocked.Exchange(ref this._rpcRejected, 0);
-			Interlocked.Exchange(ref this._lastRpcRejected, 0);
+			Volatile.Write(ref this._windowPrev, now - last);
+			Volatile.Write(ref this._rpcRejectedPrev, Interlocked.Exchange(ref this._rpcRejected, 0));
+			Volatile.Write(ref this._rpcEnteredPrev, Interlocked.Exchange(ref this._rpcEntered, 0));
+			Volatile.Write(ref this._rpcCompletedPrev, Interlocked.Exchange(ref this._rpcCompleted, 0));
+			Volatile.Write(ref this._rpcLatencyPrev, Interlocked.Exchange(ref this._rpcLatency, 0));
+			Volatile.Write(ref this._rpcMaxLatencyPrev, Interlocked.Exchange(ref this._rpcMaxLatency, 0));
+		}
 
-			Interlocked.Exchange(ref this._rpcEntered, 0);
-			Interlocked.Exchange(ref this._lastRpcEntered, 0);
+		long GetWindowValue(ref long value)
+		{
+			this.TryRotate();
+			return Volatile.Read(ref value);
+		}
 
-			Interlocked.Exchange(ref this._rpcCompleted, 0);
-			Interlocked.Exchange(ref this._lastRpcCompleted, 0);
-
-			Interlocked.Exchange(ref this._rpcLatency, 0);
-			Interlocked.Exchange(ref this._rpcMaxLatency, 0);
+		double GetWindowRate(long count)
+		{
+			var milliseconds = Volatile.Read(ref this._windowPrev);
+			return milliseconds > 0 ? count * 1000.0 / milliseconds : 0;
 		}
 
 		double GetRate(ref long last, long current, double elapsed)
